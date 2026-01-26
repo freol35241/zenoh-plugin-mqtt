@@ -54,8 +54,10 @@ use zenoh_plugin_trait::{plugin_long_version, plugin_version, Plugin, PluginCont
 pub mod config;
 mod mqtt_helpers;
 mod mqtt_session_state;
+mod retained_msg_store;
 use config::{AuthConfig, Config, TLSConfig};
 use mqtt_session_state::MqttSessionState;
+use retained_msg_store::RetainedMessageStore;
 
 lazy_static::lazy_static! {
     static ref WORK_THREAD_NUM: AtomicUsize = AtomicUsize::new(config::DEFAULT_WORK_THREAD_NUM);
@@ -204,6 +206,9 @@ async fn run(
         );
     }
 
+    // Create retained message store
+    let retained_store = Arc::new(RetainedMessageStore::new());
+
     // Start MQTT Server task
     let config = Arc::new(config);
     let auth_dictionary = Arc::new(auth_dictionary);
@@ -233,6 +238,7 @@ async fn run(
                                 zsession.clone(),
                                 config.clone(),
                                 auth_dictionary.clone(),
+                                retained_store.clone(),
                             ))
                     })?
                 }
@@ -242,6 +248,7 @@ async fn run(
                             zsession.clone(),
                             config.clone(),
                             auth_dictionary.clone(),
+                            retained_store.clone(),
                         )
                     })?
                 }
@@ -452,6 +459,7 @@ fn create_mqtt_server(
     session: Arc<Session>,
     config: Arc<Config>,
     auth_dictionary: Arc<Option<HashMap<User, Password>>>,
+    retained_store: Arc<RetainedMessageStore>,
 ) -> MqttServer<
     impl ServiceFactory<IoBoxed, (), Response = (), Error = MqttError<MqttPluginError>, InitError = ()>,
     impl ServiceFactory<IoBoxed, (), Response = (), Error = MqttError<MqttPluginError>, InitError = ()>,
@@ -464,14 +472,23 @@ fn create_mqtt_server(
     let config_v5 = config.clone();
     let auth_dictionary_v3 = auth_dictionary.clone();
     let auth_dictionary_v5 = auth_dictionary.clone();
+    let retained_store_v3 = retained_store.clone();
+    let retained_store_v5 = retained_store.clone();
 
     MqttServer::new()
         .v3(v3::MqttServer::new(fn_factory_with_config(move |_| {
             let zs = zs_v3.clone();
             let config = config_v3.clone();
             let auth_dictionary = auth_dictionary_v3.clone();
+            let retained_store = retained_store_v3.clone();
             Ready::Ok::<_, ()>(fn_service(move |h| {
-                handshake_v3(h, zs.clone(), config.clone(), auth_dictionary.clone())
+                handshake_v3(
+                    h,
+                    zs.clone(),
+                    config.clone(),
+                    auth_dictionary.clone(),
+                    retained_store.clone(),
+                )
             }))
         }))
         .publish(fn_factory_with_config(
@@ -492,8 +509,15 @@ fn create_mqtt_server(
             let zs = zs_v5.clone();
             let config = config_v5.clone();
             let auth_dictionary = auth_dictionary_v5.clone();
+            let retained_store = retained_store_v5.clone();
             Ready::Ok::<_, ()>(fn_service(move |h| {
-                handshake_v5(h, zs.clone(), config.clone(), auth_dictionary.clone())
+                handshake_v5(
+                    h,
+                    zs.clone(),
+                    config.clone(),
+                    auth_dictionary.clone(),
+                    retained_store.clone(),
+                )
             }))
         }))
         .publish(fn_factory_with_config(
@@ -606,6 +630,7 @@ async fn handshake_v3(
     zsession: Arc<Session>,
     config: Arc<Config>,
     auth_dictionary: Arc<Option<HashMap<User, Password>>>,
+    retained_store: Arc<RetainedMessageStore>,
 ) -> Result<v3::HandshakeAck<MqttSessionState>, MqttPluginError> {
     let client_id = handshake.packet().client_id.to_string();
 
@@ -616,8 +641,13 @@ async fn handshake_v3(
     ) {
         Ok(_) => {
             tracing::info!("MQTT client {} connects using v3", client_id);
-            let session =
-                MqttSessionState::new(client_id, zsession, config, handshake.sink().into());
+            let session = MqttSessionState::new(
+                client_id,
+                zsession,
+                config,
+                handshake.sink().into(),
+                retained_store,
+            );
             Ok(handshake.ack(session, false))
         }
         Err(err) => {
@@ -637,7 +667,7 @@ async fn publish_v3(
 ) -> Result<(), MqttPluginError> {
     session
         .state()
-        .route_mqtt_to_zenoh(publish.topic(), publish.payload())
+        .route_mqtt_to_zenoh(publish.topic(), publish.payload(), publish.retain())
         .await
         .map_err(MqttPluginError::from)
 }
@@ -732,6 +762,7 @@ async fn handshake_v5(
     zsession: Arc<Session>,
     config: Arc<Config>,
     auth_dictionary: Arc<Option<HashMap<User, Password>>>,
+    retained_store: Arc<RetainedMessageStore>,
 ) -> Result<v5::HandshakeAck<MqttSessionState>, MqttPluginError> {
     let client_id = handshake.packet().client_id.to_string();
 
@@ -742,8 +773,13 @@ async fn handshake_v5(
     ) {
         Ok(_) => {
             tracing::info!("MQTT client {} connects using v5", client_id);
-            let session =
-                MqttSessionState::new(client_id, zsession, config, handshake.sink().into());
+            let session = MqttSessionState::new(
+                client_id,
+                zsession,
+                config,
+                handshake.sink().into(),
+                retained_store,
+            );
             Ok(handshake.ack(session))
         }
         Err(err) => {
@@ -763,7 +799,7 @@ async fn publish_v5(
 ) -> Result<v5::PublishAck, MqttPluginError> {
     session
         .state()
-        .route_mqtt_to_zenoh(publish.topic(), publish.payload())
+        .route_mqtt_to_zenoh(publish.topic(), publish.payload(), publish.retain())
         .await
         .map(|()| publish.ack())
         .map_err(MqttPluginError::from)
@@ -799,12 +835,31 @@ async fn control_v5(
         v5::Control::Subscribe(mut msg) => {
             for mut s in msg.iter_mut() {
                 let topic = s.topic().as_str();
+                let options = s.options();
+
+                // Determine whether to send retained messages based on retain_handling
+                let send_retained = match options.retain_handling {
+                    v5::codec::RetainHandling::AtSubscribe => true,
+                    v5::codec::RetainHandling::AtSubscribeNew => {
+                        // Only send if this is a new subscription
+                        !session.state().subs.read().await.contains_key(topic)
+                    }
+                    v5::codec::RetainHandling::NoAtSubscribe => false,
+                };
+
                 tracing::debug!(
-                    "MQTT client {} subscribes to '{}'",
+                    "MQTT client {} subscribes to '{}' (retain_handling={:?}, send_retained={})",
                     session.client_id,
-                    topic
+                    topic,
+                    options.retain_handling,
+                    send_retained
                 );
-                match session.state().map_mqtt_subscription(topic).await {
+
+                match session
+                    .state()
+                    .map_mqtt_subscription_with_options(topic, send_retained)
+                    .await
+                {
                     Ok(()) => s.confirm(v5::QoS::AtMostOnce),
                     Err(e) => {
                         tracing::error!("Subscription to '{}' failed: {}", topic, e);

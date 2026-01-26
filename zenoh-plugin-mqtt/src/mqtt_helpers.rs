@@ -110,17 +110,28 @@ pub(crate) enum MqttSink {
 }
 
 impl MqttSink {
-    pub(crate) fn publish_at_most_once<U>(
+    pub(crate) fn publish_at_most_once_retain<U>(
         &self,
         topic: U,
         payload: Bytes,
+        retain: bool,
     ) -> Result<(), SendPacketError>
     where
         ByteString: From<U>,
     {
         match self {
-            MqttSink::V3(sink) => sink.publish(topic, payload).send_at_most_once(),
-            MqttSink::V5(sink) => sink.publish(topic, payload).send_at_most_once(),
+            MqttSink::V3(sink) => {
+                let builder = sink.publish(topic, payload);
+                if retain {
+                    builder.retain().send_at_most_once()
+                } else {
+                    builder.send_at_most_once()
+                }
+            }
+            MqttSink::V5(sink) => sink
+                .publish(topic, payload)
+                .retain(retain)
+                .send_at_most_once(),
         }
     }
 

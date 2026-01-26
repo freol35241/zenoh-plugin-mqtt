@@ -25,7 +25,10 @@ use zenoh::{
     Result as ZResult, Session,
 };
 
-use crate::{config::Config, mqtt_helpers::*};
+use crate::{config::Config, mqtt_helpers::*, retained_msg_store::RetainedMessageStore};
+
+/// Message to be sent to an MQTT client: (topic, payload, retain_flag)
+type MqttMessage = (ByteString, Bytes, bool);
 
 #[derive(Debug)]
 pub(crate) struct MqttSessionState {
@@ -33,7 +36,8 @@ pub(crate) struct MqttSessionState {
     pub(crate) zsession: Arc<Session>,
     pub(crate) config: Arc<Config>,
     pub(crate) subs: RwLock<HashMap<String, Subscriber<()>>>,
-    pub(crate) tx: Sender<(ByteString, Bytes)>,
+    pub(crate) tx: Sender<MqttMessage>,
+    pub(crate) retained_store: Arc<RetainedMessageStore>,
 }
 
 impl MqttSessionState {
@@ -42,8 +46,9 @@ impl MqttSessionState {
         zsession: Arc<Session>,
         config: Arc<Config>,
         sink: MqttSink,
+        retained_store: Arc<RetainedMessageStore>,
     ) -> MqttSessionState {
-        let (tx, rx) = flume::bounded::<(ByteString, Bytes)>(config.tx_channel_size);
+        let (tx, rx) = flume::bounded::<MqttMessage>(config.tx_channel_size);
         spawn_mqtt_publisher(client_id.clone(), rx, sink);
 
         MqttSessionState {
@@ -52,10 +57,23 @@ impl MqttSessionState {
             config,
             subs: RwLock::new(HashMap::new()),
             tx,
+            retained_store,
         }
     }
 
     pub(crate) async fn map_mqtt_subscription(&self, topic: &str) -> ZResult<()> {
+        self.map_mqtt_subscription_with_options(topic, true).await
+    }
+
+    /// Maps an MQTT subscription to a Zenoh subscriber.
+    ///
+    /// If `send_retained` is true, any matching retained messages will be sent
+    /// to the client before live messages start arriving.
+    pub(crate) async fn map_mqtt_subscription_with_options(
+        &self,
+        topic: &str,
+        send_retained: bool,
+    ) -> ZResult<()> {
         let sub_origin = if is_allowed(topic, &self.config) {
             // if topic is allowed, subscribe to publications coming from anywhere
             Locality::Any
@@ -71,6 +89,30 @@ impl MqttSessionState {
 
         let mut subs = self.subs.write().await;
         if !subs.contains_key(topic) {
+            // Send retained messages BEFORE creating the subscriber
+            // This ensures retained messages are delivered first, as per MQTT spec
+            if send_retained {
+                let retained_messages = self.retained_store.get_matching(topic).await;
+                for (retained_topic, payload) in retained_messages {
+                    tracing::debug!(
+                        "MQTT client {}: sending retained message for topic '{}' on subscription '{}'",
+                        self.client_id,
+                        retained_topic,
+                        topic
+                    );
+                    if let Err(e) = self
+                        .tx
+                        .try_send((retained_topic.into(), payload, true))
+                    {
+                        tracing::warn!(
+                            "MQTT client {}: failed to send retained message: {}",
+                            self.client_id,
+                            e
+                        );
+                    }
+                }
+            }
+
             let ke = mqtt_topic_to_ke(topic, &self.config.scope)?;
             let client_id = self.client_id.clone();
             let config = self.config.clone();
@@ -101,6 +143,7 @@ impl MqttSessionState {
         &self,
         mqtt_topic: &ntex::router::Path<ByteString>,
         payload: &Bytes,
+        retain: bool,
     ) -> ZResult<()> {
         let topic = mqtt_topic.get_ref().as_str();
         let destination = if is_allowed(topic, &self.config) {
@@ -121,12 +164,20 @@ impl MqttSessionState {
         } else {
             topic.try_into()?
         };
-        // TODO: check allow/deny
+
+        // Handle retained message
+        if retain {
+            self.retained_store
+                .set(topic.to_string(), payload.clone())
+                .await;
+        }
+
         tracing::trace!(
-            "MQTT client {}: route from MQTT '{}' to Zenoh '{}'",
+            "MQTT client {}: route from MQTT '{}' to Zenoh '{}' (retain={})",
             self.client_id,
             topic,
             ke,
+            retain,
         );
         self.zsession
             .put(ke, payload.deref())
@@ -139,7 +190,7 @@ fn route_zenoh_to_mqtt(
     sample: Sample,
     client_id: &str,
     config: &Config,
-    tx: &Sender<(ByteString, Bytes)>,
+    tx: &Sender<MqttMessage>,
 ) -> ZResult<()> {
     let topic = ke_to_mqtt_topic_publish(sample.key_expr(), &config.scope)?;
     tracing::trace!(
@@ -149,7 +200,8 @@ fn route_zenoh_to_mqtt(
         topic
     );
     let v: Vec<_> = sample.payload().to_bytes().to_vec();
-    tx.try_send((topic, v.into())).map_err(|e| {
+    // Live messages from Zenoh are sent without the retain flag
+    tx.try_send((topic, v.into(), false)).map_err(|e| {
         zerror!(
             "MQTT client {}: error re-publishing on MQTT a Zenoh publication on {}: {}",
             client_id,
@@ -160,13 +212,13 @@ fn route_zenoh_to_mqtt(
     })
 }
 
-fn spawn_mqtt_publisher(client_id: String, rx: Receiver<(ByteString, Bytes)>, sink: MqttSink) {
+fn spawn_mqtt_publisher(client_id: String, rx: Receiver<MqttMessage>, sink: MqttSink) {
     ntex::rt::spawn(async move {
         loop {
             match rx.recv_async().await {
-                Ok((topic, payload)) => {
+                Ok((topic, payload, retain)) => {
                     if sink.is_open() {
-                        if let Err(e) = sink.publish_at_most_once(topic, payload) {
+                        if let Err(e) = sink.publish_at_most_once_retain(topic, payload, retain) {
                             tracing::trace!(
                                 "Failed to send MQTT message for client {} - {}",
                                 client_id,
